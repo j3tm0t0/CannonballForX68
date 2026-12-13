@@ -21,6 +21,8 @@ struct SceneryPacket {
  uint16_t palette[13][16];
  uint32_t start_job,restart_job,line_job[SCENERY_LINES];   // restart_job: the part of start_job a pass of the line jobs has overwritten
  uint32_t jobs[SCENERY_JOB_LONGS];
+ // 3D scope: the same lists for the right eye (jobs holds the left eye's sprite positions)
+ uint32_t line_job_r[SCENERY_LINES],jobs_r[SCENERY_JOB_LONGS];
  ScenerySprite sprite[SCENERY_MAX];
  uint32_t pcg[SCENERY_MAX][32];   // r026c: 8 pixels a long, first pixel in the top nibble (PCG byte order)
 };

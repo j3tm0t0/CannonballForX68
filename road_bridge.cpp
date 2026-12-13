@@ -85,6 +85,36 @@ static void road_line_bounds(const HWRoad&r){
  road_lines=r.roads;
  for(unsigned l=0;l<256;l++){int mn=512,mx=-1;for(int x=0;x<512;x++)if(r.roads[l*512+x]!=3){if(x<mn)mn=x;mx=x;}line_min[l]=mn;line_max[l]=mx;}
 }
+// 3D scope. The 256 road lines widen evenly (line n is about 2n pixels wide), so the line a row
+// shows is proportional to 1/distance. The separation of the two eyes' pictures is
+// p = STEREO_FAR * (1 - line / car line): 0 at the car (the screen), STEREO_FAR at the horizon,
+// below 0 (in front of the screen) under the car. The left eye's picture moves p/2 left, the right
+// eye's p/2 right: a scroll value moves the picture the other way.
+bool stereo_on=false;
+static const int STEREO_FAR=8,STEREO_CAR_ROW=208,STEREO_CAR_LINE=188;
+int stereo_p_at(const RoadFrame&f,int y){return f.eye_p[y<0?0:y>223?223:y];}
+static int stereo_line(const HWRoad&r,unsigned y){
+ const unsigned d0=r.ramBuff[y],d1=r.ramBuff[256+y],control=r.road_control&3;
+ const bool on0=(d0&2048)==0&&control!=3,on1=(d1&2048)==0&&control!=0;
+ const bool first1=control==2||control==3;
+ if(first1?on1:on0)return int(((first1?d1:d0)>>1)&255);
+ if(first1?on0:on1)return int(((first1?d0:d1)>>1)&255);
+ return -1;}
+static inline void stereo_shift(uint32_t&v,int d){v=(((v>>16)+uint32_t(d))&511)<<16|(v&0xffff);}
+static void road_stereo(const HWRoad&r,RoadFrame&f){
+ if(!stereo_on)return;
+ int car=stereo_line(r,STEREO_CAR_ROW);if(car<32)car=STEREO_CAR_LINE;
+ for(unsigned y=0;y<224;y++){const int l=stereo_line(r,y);
+  int p=l<0?STEREO_FAR:(STEREO_FAR*(car-l)*2+car)/(2*car);   // (rounded)
+  if(p<-2*STEREO_FAR)p=-2*STEREO_FAR;
+  f.eye_p[y]=int8_t(p);}
+ f.eye_far=int8_t(STEREO_FAR);f.eye_near=int8_t(STEREO_FAR*3/4);
+ memcpy(f.rows_r,f.rows,sizeof f.rows);
+ for(unsigned y=0;y<224;y++){const int p=f.eye_p[y],a=stereo_left(p),b=p-a;
+  RoadRow&L=f.rows[y],&R=f.rows_r[y];
+  stereo_shift(L.bg0,a);stereo_shift(L.bg1,a);stereo_shift(L.gpage,a);
+  stereo_shift(R.bg0,-b);stereo_shift(R.bg1,-b);stereo_shift(R.gpage,-b);}
+}
 enum {ROW_HIDDEN=0,ROW_EXACT=1,ROW_EXACT_OTHER=2,ROW_ATLAS=3,ROW_OFFSCREEN=4,ROW_OVERLAP=5};
 void road_build(const HWRoad&r,const uint16_t*pal,RoadFrame&f){
  road_line_bounds(r);
@@ -201,7 +231,8 @@ void road_build(const HWRoad&r,const uint16_t*pal,RoadFrame&f){
  //   the scroll of the row before (XEiJ, the same frame held on the screen with and without
  //   this change: with every row of the run taking the value above, a 48 pixel piece of road
  //   texture appeared on the first row of the road, where the plane comes on).
- for(unsigned y=1;y<223;y++){RoadRow&row=f.rows[y];const RoadRow&up=f.rows[y-1],&down=f.rows[y+1];   // (downwards: the rows inside a run take the value of its first row)
+ auto fixups=[&](RoadRow*rows){
+ for(unsigned y=1;y<223;y++){RoadRow&row=rows[y];const RoadRow&up=rows[y-1],&down=rows[y+1];   // (downwards: the rows inside a run take the value of its first row)
   if(!(row.road_enable&1)&&!(up.road_enable&1)&&!(down.road_enable&1))row.bg0=up.bg0;
   if(!(row.road_enable&8)&&!(up.road_enable&8)&&!(down.road_enable&8))row.bg1=up.bg1;}
  // #56: the raster interrupt of a row runs on the last line of the row before, and on a fast
@@ -214,8 +245,12 @@ void road_build(const HWRoad&r,const uint16_t*pal,RoadFrame&f){
  // not a road line moved to scroll 0 or an old page row. (One-colour runs of two or more rows take
  // the row below at their last row, so the next road row's early writes find its own line there.)
  auto flat=[&](unsigned y){const RoadRow&r=f.rows[y];for(unsigned k=1;k<5;k++)if(r.ground[k]!=r.ground[0])return false;return true;};
- for(unsigned y=1;y<224;y++)if(flat(y)&&!flat(y-1)&&f.gv_line[y-1]>=0){f.rows[y].gpage=f.rows[y-1].gpage;f.gv_line[y]=f.gv_line[y-1];}
- for(int y=222;y>=1;y--)if(flat(y)&&flat(y-1)&&!flat(y+1)&&f.gv_line[y+1]>=0){f.rows[y].gpage=f.rows[y+1].gpage;f.gv_line[y]=f.gv_line[y+1];}
+ for(unsigned y=1;y<224;y++)if(flat(y)&&!flat(y-1)&&f.gv_line[y-1]>=0){rows[y].gpage=rows[y-1].gpage;f.gv_line[y]=f.gv_line[y-1];}
+ for(int y=222;y>=1;y--)if(flat(y)&&flat(y-1)&&!flat(y+1)&&f.gv_line[y+1]>=0){rows[y].gpage=rows[y+1].gpage;f.gv_line[y]=f.gv_line[y+1];}
+ };
+ road_stereo(r,f);
+ fixups(f.rows);
+ if(stereo_on)fixups(f.rows_r);   // (gv_line comes out the same: both passes only copy it from a row the passes leave alone)
 }
 // After everything that changes the rows (road_build, visuals_build): see RoadFrame::row_changed.
 // CBX68_PROF: every row keeps its interrupt (the profiler takes one sample a line).
@@ -230,6 +265,7 @@ void road_rows_changed(RoadFrame&f){
  f.row_changed[0]=0x3ff;
  for(unsigned y=1;y<224;y++){const RoadRow&a=f.rows[y-1],&b=f.rows[y];unsigned m=0;
   if(a.bg0!=b.bg0)m|=1;if(a.bg1!=b.bg1)m|=2;if(a.gpage!=b.gpage)m|=4;
+  if(stereo_on){const RoadRow&c=f.rows_r[y-1],&d=f.rows_r[y];if(c.bg0!=d.bg0)m|=1;if(c.bg1!=d.bg1)m|=2;if(c.gpage!=d.gpage)m|=4;}   // (the other groups are the same in both)
   if(row_ne(a.front,b.front,4))m|=8;if(row_ne(a.back,b.back,4))m|=16;if(row_ne(a.ground,b.ground,5))m|=32;
   if(a.bg_y!=b.bg_y)m|=64;if(a.bg_far_y!=b.bg_far_y)m|=128;if(a.control!=b.control)m|=256;if(a.road_enable!=b.road_enable)m|=512;
   f.row_changed[y]=uint16_t(m);}

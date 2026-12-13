@@ -948,9 +948,28 @@ extern "C" uint32_t scenery_tile_rows8(const uint8_t*src,unsigned rows,uint32_t*
 static uint32_t asm_check[8];static uint8_t chk_met[256];   // rows: calls, colour lookups left to C, mismatches; finish: calls, mismatches
 #endif
 #endif
+// 3D scope: separation of each tile = that of the last sprite drawn over it, taken at the sprite's
+// foot (the road row it stands on: one depth for the road and what stands on it). A tile with no
+// sprite drawn this frame keeps its value (a partial or reused capture leaves it as it was).
+static int8_t tile_p[14][20];static const RoadFrame*scenery_frame=0;
+static int scenery_tile_p(const ScenerySprite&sp){const unsigned tx=unsigned(sp.x-16)>>4,ty=sp.row;return tx<20&&ty<14?tile_p[ty][tx]:0;}
+// where the sprite positions are in the job lists (offset of the long with x), and the right eye's
+// share of the separation: the right eye's lists are the left eye's with these moved
+enum {STEREO_PATCHES=4096};
+static struct {uint16_t off;int8_t p;} stereo_patch[STEREO_PATCHES];static unsigned stereo_patches=0;
+static void scenery_stereo_finish(SceneryPacket&S,unsigned used){
+ memcpy(S.jobs_r,S.jobs,used*4);
+ for(unsigned k=0;k<stereo_patches;k++){const unsigned o=stereo_patch[k].off;S.jobs_r[o]=S.jobs[o]+(uint32_t(int32_t(stereo_patch[k].p))<<16);}
+#ifdef OR_X68K
+ const uint32_t d=uint32_t((uintptr_t)S.jobs_r-(uintptr_t)S.jobs);   // job references are addresses
+#else
+ const uint32_t d=0;                                                    // (offsets + 1: the same in both)
+#endif
+ for(unsigned l=0;l<SCENERY_LINES;l++)S.line_job_r[l]=S.line_job[l]?S.line_job[l]+d:0;
+}
 static void build_scenery_body(SceneryPacket&S,const uint16_t*pal,CarPacket&car,const HudPacket&hud,bool sprites_on){
  S.count=S.kept=S.dropped=S.blocks=S.dropped_banks=S.reused=S.line_longs_max=S.shared=S.car_dropped=0;
- S.start_job=S.restart_job=0;memset(S.line_job,0,sizeof S.line_job);
+ S.start_job=S.restart_job=0;memset(S.line_job,0,sizeof S.line_job);memset(S.line_job_r,0,sizeof S.line_job_r);
  const bool car_hw=!car.overflow&&!car.text_mode;
  const unsigned car_sprites=car_hw?car.count:0,car_patterns=car_hw?car.patterns:0,car_blocks=car_hw?car.palettes:0;
  S.first_block=3+car_blocks;scenery_palette=pal;
@@ -1125,6 +1144,7 @@ static void build_scenery_body(SceneryPacket&S,const uint16_t*pal,CarPacket&car,
  // tiles that a captured sprite may have drawn into (bit tx of row ty); the tile pass
  // visits only these (a tile no sprite reached has no pixels: same result, no reads)
  uint32_t tile_live[14]={0};
+ // (3D scope: scenery_tile_p, set below)
 #ifndef OR_X68K
  scenery_entry_count=0;
 #endif
@@ -1146,7 +1166,8 @@ static void build_scenery_body(SceneryPacket&S,const uint16_t*pal,CarPacket&car,
    for(unsigned k=0;k<16;k++){if(k==0||k==15||(shadow&&k==10)){table[k]=0;continue;}unsigned q=scenery_map[base|k];table[k]=uint16_t(q==255?0:q?q:slot(base|k));}
    int xb[2]={320,-1};video.sprite_layer->capture_entry_table8(r,scenery_pixels,table,xb);
    const int x0=std::max(0,xb[0]),x1=std::min(319,xb[1]),y0=std::max(0,std::min(top,bottom)),y1=std::min(223,std::max(top,bottom));
-   if(x0<=x1&&y0<=y1){const uint32_t cols=((2u<<(x1>>4))-1)&~((1u<<(x0>>4))-1);for(int ty=y0>>4;ty<=y1>>4;ty++)tile_live[ty]|=cols;}}
+   if(x0<=x1&&y0<=y1){const uint32_t cols=((2u<<(x1>>4))-1)&~((1u<<(x0>>4))-1);for(int ty=y0>>4;ty<=y1>>4;ty++)tile_live[ty]|=cols;}
+   if(stereo_on&&x0<=x1&&y0<=y1){const int8_t p=int8_t(stereo_p_at(*scenery_frame,std::max(top,bottom)));for(int ty=y0>>4;ty<=y1>>4;ty++)for(int tx=x0>>4;tx<=x1>>4;tx++)tile_p[ty][tx]=p;}}
 #ifndef OR_X68K
   video.sprite_layer->capture_entry(r,scenery_std);
 #endif
@@ -1454,6 +1475,7 @@ static void build_scenery_body(SceneryPacket&S,const uint16_t*pal,CarPacket&car,
   S.start_job=scenery_ref(S,unsigned(o_start));S.restart_job=scenery_ref(S,unsigned(o_restart));
   for(unsigned l=0;l<224;l++)if(o_line[l]>=0)S.line_job[l]=scenery_ref(S,unsigned(o_line[l]));
   scenery_start_longs+=o_longs[0];scenery_restart_longs+=o_longs[1];scenery_line_longs+=o_longs[2];
+  if(stereo_on)scenery_stereo_finish(S,last_used);   // (the patch list is still that of the copied lists)
   last_S=&S;++scenery_packet_reuses;
   return;
  }
@@ -1524,12 +1546,14 @@ static void build_scenery_body(SceneryPacket&S,const uint16_t*pal,CarPacket&car,
   else{s_last[sn]=int8_t(r);S.sprite[u].kept=1;++S.kept;jobs[njobs++]={int16_t(ls),0,0,uint16_t(sn),uint16_t(u),0};}
  }
  // 5. job lists: vertical blank first, then one list per raster interrupt
- unsigned off=0;
+ unsigned off=0;stereo_patches=0;
  auto emit=[&](const SceneryJob&j,uint32_t m){
   if(off+300>SCENERY_JOB_LONGS){++scenery_overflow;return;}   // never past the buffer (room for a job and the list ends)
   if(!j.pcg){const ScenerySprite&sp=S.sprite[j.sprite];unsigned n=car_sprites+j.res,pattern=car_pattern_slot(p_of[j.sprite]);
    S.jobs[off++]=0xeb0000UL+n*8;S.jobs[off++]=1;
-   S.jobs[off++]=(uint32_t(uint16_t(sp.x))<<16)|uint16_t(sp.y);
+   if(stereo_on&&off<SCENERY_JOB_LONGS){const int p=scenery_tile_p(sp);stereo_patch[stereo_patches].off=uint16_t(off);stereo_patch[stereo_patches].p=int8_t(p);if(stereo_patches<STEREO_PATCHES-1)++stereo_patches;
+    S.jobs[off++]=(uint32_t(uint16_t(sp.x-stereo_left(p)))<<16)|uint16_t(sp.y);}
+   else S.jobs[off++]=(uint32_t(uint16_t(sp.x))<<16)|uint16_t(sp.y);
    S.jobs[off++]=(uint32_t(((S.first_block+sp.block)<<8)|(pattern&255))<<16)|3u;}
   else{unsigned pattern=car_pattern_slot(j.res);const uint32_t*p=pcg_of(j.sprite);
    uint32_t*d=S.jobs+off;const uint32_t at=0xeb8000UL+pattern*128;
@@ -1567,7 +1591,7 @@ static void build_scenery_body(SceneryPacket&S,const uint16_t*pal,CarPacket&car,
   const unsigned restart_off=off;S.restart_job=scenery_ref(S,off);o_restart=int32_t(off);
   if(hud.active&&hud.bands>1)emit_pal(0);
   for(int k=head[SCENERY_LINES];k>=0;k=next_job[k]){const SceneryJob&j=jobs[k];
-   if(!j.pcg){if(s_rewritten[j.res])emit(j,0);}
+   if(!j.pcg){if(s_rewritten[j.res]||stereo_on)emit(j,0);}   // (3D scope: every sprite position, for the other eye)
    else if(p_rewritten[j.res])emit(j,SCENERY_DIFF?diff_mask(pcg_of(unsigned(p_content[j.res])),pcg_of(j.sprite)):0xffffffffu);}
   S.jobs[off++]=0;
   scenery_restart_longs+=off-restart_off;
@@ -1579,6 +1603,7 @@ static void build_scenery_body(SceneryPacket&S,const uint16_t*pal,CarPacket&car,
  for(unsigned i=0;i<S.count;i++)o_kept[i]=S.sprite[i].kept;
  for(unsigned i=0;i<car_sprites;i++){o_car2[i]=car.registers[i][2];o_car3[i]=car.registers[i][3];}
  last_S=&S;last_used=off;last_sig=sig;last_ok=key_ok;
+ if(stereo_on)scenery_stereo_finish(S,off);
 }
 #if defined(OR_X68K)&&defined(CBX68_TRACE)
 // per frame: scenery, capture, tiles (50us units), sprites, game sprite entries, dropped -> FRAMES.BIN
@@ -1621,7 +1646,8 @@ static uint32_t irq_hist[16],irq_hist_last=0;   // frames by raster interrupts t
 #ifdef OR_X68K
 extern RoadRow* volatile road_scan;
 extern "C"{RoadRow* volatile road_scan_end=0;volatile uint8_t scenery_unfinished=0,scenery_dirty=0;}   // set by road_vblank_irq: where the last pass ended
-static const RoadRow*vblank_rows=0;static bool vblank_state_ok=false;static uint32_t scenery_restarts=0,scenery_skipped_blanks=0;
+extern "C" volatile uint8_t stereo_eye;
+static const RoadRow*vblank_rows=0,*vblank_eye_rows=0;static bool vblank_state_ok=false;static uint32_t scenery_restarts=0,scenery_skipped_blanks=0;
 #endif
 // Runs at interrupt mask 5 with the raster interrupts enabled (road_irq.S: from the vertical
 // blank interrupt, or from the raster interrupt whose job loop that blank found running); the
@@ -1646,17 +1672,21 @@ extern "C" void scenery_vblank(const RoadRow*rows){
  // The same frame again, and its last pass ran every line job on the state this function left:
  // the sprite numbers and patterns no line job touches still hold the start state.
  const bool dirty=scenery_dirty;scenery_dirty=0;   // a blank that came during the last blank's work cut that pass off
- const bool again=rows==vblank_rows&&vblank_state_ok&&!dirty&&!scenery_unfinished&&road_scan_end==rows+224;
- vblank_rows=rows;vblank_state_ok=false;
- if(again){if(S.restart_job)scenery_run((const uint32_t*)S.restart_job);++scenery_restarts;}
- else if(S.start_job)scenery_run((const uint32_t*)S.start_job);
+ // 3D scope: the right eye's rows and lists (the restart list then sets every sprite position)
+ const bool right=stereo_on&&stereo_eye;
+ const RoadRow*const eye_rows=right?f->rows_r:rows;
+ const uint32_t eye_d=right?uint32_t((uintptr_t)S.jobs_r-(uintptr_t)S.jobs):0;
+ const bool again=rows==vblank_rows&&vblank_state_ok&&!dirty&&!scenery_unfinished&&road_scan_end==vblank_eye_rows+224;
+ vblank_rows=rows;vblank_eye_rows=eye_rows;vblank_state_ok=false;
+ if(again){if(S.restart_job)scenery_run((const uint32_t*)(S.restart_job+eye_d));++scenery_restarts;}
+ else if(S.start_job)scenery_run((const uint32_t*)(S.start_job+eye_d));
  // The line jobs start at line 0. When the blank's work ran long, the raster interrupts have
  // already passed some lines: those are owed, and the loop of the next raster interrupt writes
  // their lists first, late but in order (a pattern job holds only the longs that differ from
  // what the job before it left, so none may be left out).
  {uint16_t sr;__asm__ volatile("move.w %%sr,%0\n ori.w #0x0700,%%sr":"=d"(sr));
-  const unsigned done=unsigned((const RoadRow*)road_scan-rows);
-  scenery_scan=(uint32_t)(uintptr_t)S.line_job;scenery_owed=uint16_t(done<224?done:224);scenery_line=0;
+  const unsigned done=unsigned((const RoadRow*)road_scan-eye_rows);
+  scenery_scan=(uint32_t)(uintptr_t)(right?S.line_job_r:S.line_job);scenery_owed=uint16_t(done<224?done:224);scenery_line=0;
   __asm__ volatile("move.w %0,%%sr"::"d"(sr));
   bool late=false;for(unsigned l=0;l<done&&l<224&&!late;l++)if(S.line_job[l])late=true;
   if(late)++scenery_skipped_blanks;
@@ -1669,6 +1699,10 @@ extern "C" void scenery_vblank(const RoadRow*rows){
 // PC: run the job lists on a model of the sprite registers and PCG, draw every line with the
 // state at that line, and compare with the kept sprites drawn directly. Also the kept pixels
 // against the captured colours, and the capture against the reference sprite renderer.
+// 3D scope (PC): the eye the preview shows (0 left, 1 right). The kept sprites are then expected
+// where that eye's lists put them; tiles moved by different amounts may overlap (those pixels are
+// not compared), and the capture (taken at the original positions) is not compared.
+unsigned stereo_preview_eye=0;
 static void scenery_preview(const RoadFrame&f,uint16_t*out){
  const SceneryPacket&S=f.visual.scenery;const CarPacket&car=f.visual.car;
  const bool car_hw=!car.overflow&&!car.text_mode;const unsigned car_sprites=car_hw?car.count:0;
@@ -1685,9 +1719,10 @@ static void scenery_preview(const RoadFrame&f,uint16_t*out){
  run(S.start_job);
  static uint32_t expected[320*224],shown[320*224];memset(expected,0,sizeof expected);memset(shown,0,sizeof shown);
  for(unsigned i=0;i<S.count;i++){const ScenerySprite&sp=S.sprite[i];if(!sp.kept)continue;
-  for(unsigned yy=0;yy<16;yy++)for(unsigned xx=0;xx<16;xx++){int x=sp.x-16+int(xx),y=sp.y-16+int(yy);if(x<0||x>=320||y<0||y>=224)continue;
+  int dx=0;if(stereo_on){const int p=scenery_tile_p(sp),a=stereo_left(p);dx=stereo_preview_eye?p-a:-a;}
+  for(unsigned yy=0;yy<16;yy++)for(unsigned xx=0;xx<16;xx++){int x=sp.x+dx-16+int(xx),y=sp.y-16+int(yy);if(x<0||x>=320||y<0||y>=224)continue;
    unsigned n=(S.pcg[i][(xx>>3)*16+yy]>>(28-4*(xx&7)))&15;
-   if(n){if(expected[y*320+x]){fprintf(stderr,"SCENERY FAIL overlap\n");std::exit(16);}expected[y*320+x]=S.palette[sp.block][n]|0x10000u;}}}
+   if(n){if(expected[y*320+x]){if(stereo_on){expected[y*320+x]=0xffffffffu;continue;}fprintf(stderr,"SCENERY FAIL overlap\n");std::exit(16);}expected[y*320+x]=S.palette[sp.block][n]|0x10000u;}}}
  static uint32_t scenery_only[320*224];memcpy(scenery_only,expected,sizeof expected);
  for(unsigned i=0;i<car_sprites;i++){if(!car.registers[i][3])continue;unsigned slot=((car.registers[i][2]>>8)&15)-3;int tx=int(car.registers[i][0])-16,ty=int(car.registers[i][1])-16;
   for(int yy=0;yy<16;yy++)for(int xx=0;xx<16;xx++){int x=tx+xx,y=ty+yy;if(x<0||x>=320||y<0||y>=224)continue;
@@ -1695,7 +1730,7 @@ static void scenery_preview(const RoadFrame&f,uint16_t*out){
    if(n)expected[y*320+x]=car.palette[slot][n]|0x10000u;}}
  for(unsigned pass=0;pass<2;pass++){
  if(pass){   // the same frame shown again: only the restart part of the start state
-  for(unsigned i=0;i<320*224;i++)if(shown[i]!=expected[i]){fprintf(stderr,"SCENERY FAIL raster x=%u y=%u\n",i%320,i/320);std::exit(16);}
+  for(unsigned i=0;i<320*224;i++)if(shown[i]!=expected[i]&&expected[i]!=0xffffffffu){fprintf(stderr,"SCENERY FAIL raster x=%u y=%u\n",i%320,i/320);std::exit(16);}
   memset(shown,0,sizeof shown);run(S.restart_job);}
  for(unsigned y=0;y<224;y++){
   run(S.line_job[y]);
@@ -1709,7 +1744,8 @@ static void scenery_preview(const RoadFrame&f,uint16_t*out){
  }
  }
  for(unsigned i=0;i<320*224;i++){
-  if(shown[i]!=expected[i]){fprintf(stderr,"SCENERY FAIL raster x=%u y=%u\n",i%320,i/320);std::exit(16);}
+  if(shown[i]!=expected[i]&&expected[i]!=0xffffffffu){fprintf(stderr,"SCENERY FAIL raster x=%u y=%u\n",i%320,i/320);std::exit(16);}
+  if(stereo_on){if(shown[i])out[i]=uint16_t(shown[i]);continue;}
   unsigned v=scenery_check_pixels[i];if(v==S16_PALETTE_ENTRIES)v=0;
   if(v>=S16_PALETTE_ENTRIES){++scenery_shadow_pixels;if(scenery_only[i])out[i]=uint16_t(shown[i]);continue;}   // darkened by a shadow: shown undarkened
   if(v){++scenery_pixels_total;if(!scenery_only[i])++scenery_dropped_pixels;else if((scenery_only[i]&0xffff)!=scenery_palette[v&8191]){fprintf(stderr,"SCENERY FAIL colour x=%u y=%u\n",i%320,i/320);std::exit(16);}}
@@ -1880,11 +1916,14 @@ void visuals_build(RoadFrame&f,const uint16_t*pal){
  v.car.count=v.car.patterns=v.car.palettes=v.car.overflow=v.car.line_max=v.car.text_mode=0;
  if(visual_mode&2)build_car(v.car,pal);
  build_hud(v.hud,pal,v.car.text_mode!=0);   // r027: before the scenery jobs (its palette changes go into them)
+ scenery_frame=&f;
  build_scenery(v.scenery,pal,v.car,v.hud,(visual_mode&2)!=0);   // r026
 #ifndef OR_X68K
  if(show_background||(visual_mode&2))scenery_measure(pal,v.car);
 #endif
  for(int y=0;y<224;y++)if(v.car.text_mode||v.hud.active)f.rows[y].control|=0x20;
+ // 3D scope: the right eye's rows differ only in the horizontal scrolls (road_stereo)
+ if(stereo_on)for(int y=0;y<224;y++){RoadRow&R=f.rows_r[y];const RoadRow&L=f.rows[y];R.bg_y=L.bg_y;R.bg_far_y=L.bg_far_y;R.control=L.control;}
 }
 #ifdef OR_X68K
 static void commit_body(const RoadFrame*f);
@@ -1922,6 +1961,19 @@ extern "C" void visuals_native_commit(const RoadFrame*f){
  for(unsigned i=0;i<c.palettes;i++)for(unsigned n=1;n<=c.groups[i];n++)*(volatile uint16_t*)(0xe82200UL+(i+3)*32+n*2)=opaque_colour(c.palette[i][n]);
  // r026: the car's PCG patterns are written by the scenery job lists (shared pattern pool)
  for(unsigned i=0;i<c.count;i++)for(unsigned n=0;n<4;n++)*(volatile uint16_t*)(0xeb0000UL+i*8+n*2)=c.registers[i][n];
+#endif
+}
+// 3D scope: the tile layers of the eye this blank shows (road_irq.S, every blank after the commit)
+// The far layer goes to the horizon's separation, the near one a little in front of it.
+static int stereo_layer_shift(int p,bool right){const int a=stereo_left(p);return right?-(p-a):a;}
+extern "C" void stereo_vblank(const RoadFrame*f){
+#ifdef OR_X68K
+ if(!f||(f->visual.flags&4))return;   // (a full-screen picture: no depth)
+ const bool right=stereo_eye!=0;
+ *(volatile uint16_t*)0xe80018=(f->visual.near_world+stereo_layer_shift(f->eye_near,right))&511;
+ *(volatile uint16_t*)0xe8001c=(f->visual.far_world+stereo_layer_shift(f->eye_far,right))&511;
+#else
+ (void)f;
 #endif
 }
 static void visuals_preview_body(const RoadFrame&f,uint16_t*out);

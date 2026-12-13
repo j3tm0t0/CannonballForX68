@@ -24,7 +24,13 @@ road_vblank_irq:
  clr.w scenery_owed
  addq.b #1,scenery_gen
  move.l road_active,%d0
+ /* 3D scope: the eye of the blank before again (its sprite positions and scrolls stay) */
+ tst.b stereo_eye
+ beq 8f
+ add.l road_rows_r_offset,%d0
+8:
  move.l %d0,road_scan
+ move.l road_active,%d0
  add.l road_mask_offset,%d0
  move.l %d0,road_mask_scan
  move.w #72,0xe80012
@@ -52,7 +58,21 @@ road_vblank_irq:
  clr.w scenery_owed
  addq.b #1,scenery_gen           /* a job list of the old frame that is still being written stops */
  move.l road_active,%d0
+ /* 3D scope: the other eye from this blank on. The shutters ($E8E003, written whole: bit 3 must
+    stay 0) open for the eye whose rows, scrolls and sprite positions this blank sets up:
+    1 = left eye, 2 = right eye (as the games made for the 3D scope use it). */
+ tst.b stereo_on
+ beq 8f
+ bchg #0,stereo_eye
+ moveq #1,%d1
+ add.b stereo_eye,%d1
+ move.b %d1,0xe8e003
+ tst.b stereo_eye
+ beq 8f
+ add.l road_rows_r_offset,%d0
+8:
  move.l %d0,road_scan
+ move.l road_active,%d0
  add.l road_mask_offset,%d0
  move.l %d0,road_mask_scan
  move.w #72,0xe80012
@@ -77,6 +97,12 @@ vblank_work:
  beq 1f
  move.l %d0,-(%sp)
  jsr visuals_native_commit
+ addq.l #4,%sp
+1:
+ tst.b stereo_on
+ beq 1f
+ move.l road_active,-(%sp)
+ jsr stereo_vblank               /* 3D scope: the tile layers' scrolls of this eye */
  addq.l #4,%sp
 1:
  /* r026: scenery sprites of the shown frame: load the frame-start state, point at its line jobs */

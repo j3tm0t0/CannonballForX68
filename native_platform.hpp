@@ -22,6 +22,7 @@ RoadRow* volatile road_pending=0;
 RoadRow* volatile road_scan=0;
 // r031f: where the raster interrupt reads RoadFrame::row_changed (set with road_scan at the vertical blank)
 extern "C"{uint16_t* volatile road_mask_scan=0;uint32_t road_mask_offset=uint32_t(offsetof(RoadFrame,row_changed));}
+extern "C"{uint32_t road_rows_r_offset=uint32_t(offsetof(RoadFrame,rows_r));volatile uint8_t stereo_eye=0;}   // 3D scope (road_irq.S)
 volatile uint32_t road_vblanks=0,road_shown=0,road_irq_count=0;
 extern "C"{volatile uint8_t road_vblank_busy=0;volatile uint32_t road_vblank_overruns=0;}
 static uint32_t io_probe_ns[5],io_probe_n[5],pcg_long_ns=0;
@@ -286,6 +287,7 @@ static void platform_exit(){
    while(steps<40&&n<400000UL){for(unsigned j=0;j<8;j++){*q=v;*q=v;*q=v;*q=v;}n+=32;t=HW8(0xe88023);steps=(t0+200-t)%200;}
    io_probe_ns[k]=steps?steps*50000UL/n:0;io_probe_n[k]=n;}}
  HW8(0xe88019)=0;HW16(0xe80012)=1023;HW16(0xeb0808)=0;
+ if(stereo_on)HW8(0xe8e003)=0;   // 3D scope: both shutters open again
  *(volatile uint32_t*)0x134=saved_vblank;*(volatile uint32_t*)0x138=saved_raster;
  HW8(0xe88003)=saved_aer;HW8(0xe88007)=saved_iera;HW8(0xe88013)=saved_imra;
  HW8(0xe8800b)&=0x9f;HW8(0xe8800f)&=0x9f;HW8(0xe8801f)=saved_tadr;HW8(0xe88019)=saved_tacr;

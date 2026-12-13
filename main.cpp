@@ -16,6 +16,20 @@ static void snapshot(const char* name) {
     fclose(f);
 }
 #ifndef OR_X68K
+// 3D scope (PC check, STAGE1_STEREO=1): the left and the right eye's pictures side by side
+static void stereo_snapshot(const RoadFrame&f,const char*name){
+ static RoadFrame t;static uint16_t px[2][320*224];
+ extern unsigned stereo_preview_eye;
+ for(unsigned eye=0;eye<2;eye++){
+  t=f;stereo_preview_eye=eye;
+  if(eye){memcpy(t.rows,f.rows_r,sizeof t.rows);memcpy(t.visual.scenery.jobs,f.visual.scenery.jobs_r,sizeof t.visual.scenery.jobs);}
+  if(!(t.visual.flags&4)){auto sh=[&](int p){const int a=stereo_left(p);return eye?-(p-a):a;};t.visual.near_world+=sh(f.eye_near);t.visual.far_world+=sh(f.eye_far);}
+  road_preview(t,px[eye]);visuals_preview(t,px[eye]);}
+ stereo_preview_eye=0;
+ FILE*o=fopen(name,"wb");if(!o)return;fprintf(o,"P6\n640 224\n255\n");
+ for(int y=0;y<224;y++)for(unsigned eye=0;eye<2;eye++)for(int x=0;x<320;x++){unsigned w=px[eye][y*320+x];fputc(((w>>6)&31)*8,o);fputc(((w>>11)&31)*8,o);fputc(((w>>1)&31)*8,o);}
+ fclose(o);
+}
 
 #include "verify_timeline.hpp"
 #include "verify_road_bridge.hpp"
@@ -78,6 +92,7 @@ int main(int argc,char**argv) {
      if(w[0]=='f'&&w[1]=='r'&&w[2]=='o'&&w[3]=='m')bench_from=(atoi(argv[a]+4)+1)&~1;   // (a game step: even)
      if(!strcmp(w,"hold"))bench_hold=true;
      if(!strcmp(w,"noskip"))native_skip_mode=0;
+     if(!strcmp(w,"3d"))stereo_on=true;   // 3D scope: left and right eye on every other refresh
      if(!strcmp(w,"nosound"))audio_enabled=0;   // r031: sound off
      if(!strcmp(w,"nopcm"))audio_pcm_enabled=0;   // r031c: FM only
      if(!strcmp(w,"nofm"))audio_fm_enabled=0;    // PCM only
@@ -101,7 +116,7 @@ int main(int argc,char**argv) {
     // Cannonball for x68: 5th argument = ROM folder (default ROMS\, as Cannonball's roms/ folder)
     {extern const char* cbx68_rom_path;
      auto option_word=[](const char*a){char w[8]={0};for(int k=0;k<7&&a[k];k++)w[k]=char(a[k]|32);
-      return !strcmp(w,"vsync")||!strcmp(w,"clock")||!strcmp(w,"hz60")||!strcmp(w,"skip")||!strcmp(w,"noskip")||!strcmp(w,"nosound")||!strcmp(w,"nopcm")||!strcmp(w,"nofm")||!strcmp(w,"light")||!strcmp(w,"full")||!strcmp(w,"main")||!strcmp(w,"hold")||(w[0]=='f'&&w[1]=='r'&&w[2]=='o'&&w[3]=='m');};
+      return !strcmp(w,"vsync")||!strcmp(w,"clock")||!strcmp(w,"hz60")||!strcmp(w,"skip")||!strcmp(w,"noskip")||!strcmp(w,"nosound")||!strcmp(w,"nopcm")||!strcmp(w,"nofm")||!strcmp(w,"light")||!strcmp(w,"full")||!strcmp(w,"main")||!strcmp(w,"hold")||!strcmp(w,"3d")||(w[0]=='f'&&w[1]=='r'&&w[2]=='o'&&w[3]=='m');};
      if(argc>5&&!option_word(argv[5]))cbx68_rom_path=argv[5];}
     if(argc>4){if(!strcmp(argv[4],"road")||visual_cycle)visual_mode=0;else if(!strcmp(argv[4],"bg"))visual_mode=1;else if(!strcmp(argv[4],"car"))visual_mode=2;else if(!strcmp(argv[4],"both"))visual_mode=3;}
     memset(&config.engine,0,sizeof config.engine);
@@ -150,6 +165,7 @@ int main(int argc,char**argv) {
     }
     if(!visuals_load()){puts("BACKGROUND INIT FAILED");return 4;}
 #ifndef OR_X68K
+    if(getenv("STAGE1_STEREO"))stereo_on=true;   // 3D scope (PC check: stereo_NNNNN.ppm next to road_NNNNN.ppm)
     if(getenv("STAGE1_CHECK_ROAD"))verify_road_bridge();
 #endif
 #ifndef OR_X68K
@@ -408,7 +424,7 @@ int main(int argc,char**argv) {
              static uint64_t dg=1469598103934665603ULL;static unsigned dn=0;for(int i=0;i<320*224;i++){dg^=video.pixels[i];dg*=1099511628211ULL;}++dn;
              if(dn%50==0||getenv("R028_DIGEST_ALL"))printf("R028 DIGEST draw=%u frame=%d %016llx\n",dn,frame,(unsigned long long)dg);}
             timeline_render(frame);
-            if(frame==299||frame==599||frame==999||frame%1000==999){char n[48];snprintf(n,sizeof n,"road_%05d.ppm",frame);snapshot(n);}
+            if(frame==299||frame==599||frame==999||frame%1000==999){char n[48];snprintf(n,sizeof n,"road_%05d.ppm",frame);snapshot(n);if(stereo_on){snprintf(n,sizeof n,"stereo_%05d.ppm",frame);stereo_snapshot(road_frame,n);}}
 #endif
         }
 #ifdef OR_X68K
