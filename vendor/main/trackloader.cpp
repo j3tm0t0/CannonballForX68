@@ -96,7 +96,9 @@ bool TrackLoader::set_layout_track(const char* filename)
 
 void TrackLoader::init_original_tracks(bool jap)
 {
-    stage_data = jap ? STAGE_MAPPING_JAP : STAGE_MAPPING_USA;
+    // Cannonball for x68: the Revision A master CPU ROMs hold the same table as the Japanese
+    // edition (0xE186 there; 0xE49C in Revision B, with the order above).
+    stage_data = (jap || assets.rev_a) ? STAGE_MAPPING_JAP : STAGE_MAPPING_USA;
 
     display_start_line = true;
 
